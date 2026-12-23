@@ -28,6 +28,9 @@ import { readFileSync } from 'node:fs';
 const PROJECT = 'campusswap-2c21f';
 const IMG = 'https://res.cloudinary.com/demo-cloud/image/upload/v1/campusswap/1.jpg';
 const T0 = Timestamp.fromDate(new Date('2020-01-01T00:00:00Z')); // fixed "old" time
+// A time chosen by the client. A minute in the past, so it can never coincide
+// with the server's request.time (Timestamp.now() occasionally did in CI).
+const clientClock = () => Timestamp.fromMillis(Date.now() - 60_000);
 
 // ---- tiny test harness -----------------------------------------------------
 const rows = [];
@@ -231,7 +234,7 @@ await test('listings', 'more than 6 images is rejected', () =>
 await test('listings', 'non-zero favoriteCount at create is rejected', () =>
   assertFails(setDoc(doc(alice, 'listings/new8'), listing('alice', { favoriteCount: 3 }))));
 await test('listings', 'client-clock createdAt is rejected (must be serverTimestamp)', () =>
-  assertFails(setDoc(doc(alice, 'listings/new9'), listing('alice', { createdAt: Timestamp.now(), updatedAt: Timestamp.now() }))));
+  assertFails(setDoc(doc(alice, 'listings/new9'), listing('alice', { createdAt: clientClock(), updatedAt: clientClock() }))));
 await test('listings', 'signed-in user reads a listing', () =>
   assertSucceeds(getDoc(doc(bob, 'listings/l_read'))));
 await test('listings', 'owner edits own listing title', () =>
@@ -291,7 +294,7 @@ await test('chat', 'photo-only message is allowed', () =>
     { id: 'm4', senderId: 'bob', text: '', imageUrl: IMG, readBy: [], sentAt: serverTimestamp() })));
 await test('chat', 'client-clock sentAt is rejected', () =>
   assertFails(setDoc(doc(bob, 'conversations/c1/messages/m5'),
-    { id: 'm5', senderId: 'bob', text: 'hi', readBy: [], sentAt: Timestamp.now() })));
+    { id: 'm5', senderId: 'bob', text: 'hi', readBy: [], sentAt: clientClock() })));
 await test('chat', 'messages are immutable (no edit)', () =>
   assertFails(updateDoc(doc(bob, 'conversations/c1/messages/m1'), { text: 'edited' })));
 
