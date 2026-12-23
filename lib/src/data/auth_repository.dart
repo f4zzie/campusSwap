@@ -12,11 +12,66 @@ class AuthRepository {
   final FirebaseAuth _auth;
   final FirebaseFirestore _firestore;
 
+  /// Fields that are private to the account holder. They are stored in
+  /// `users/{uid}/private/account`, never in the public profile that every
+  /// signed-in student can read.
+  static const privateFields = ['email', 'fcmTokens'];
+
+  DocumentReference<Map<String, dynamic>> _privateAccount(String uid) =>
+      _firestore.collection('users').doc(uid).collection('private').doc('account');
+
+  /// The public part of [profile]: everything except [privateFields].
+  static Map<String, dynamic> publicJson(UserProfile profile) =>
+      profile.toJson()..removeWhere((key, _) => privateFields.contains(key));
+
+  Future<void> _createProfile(UserProfile profile) async {
+    final batch = _firestore.batch();
+    batch.set(_firestore.collection('users').doc(profile.id), publicJson(profile));
+    batch.set(_privateAccount(profile.id), {
+      'email': profile.email,
+      'fcmTokens': <String>[],
+    });
+    await batch.commit();
+  }
+
+  /// Moves the email address and push tokens of a profile created before
+  /// they became private into `private/account`. Safe to call repeatedly.
+  Future<void> migratePrivateFields(String uid) async {
+    final ref = _firestore.collection('users').doc(uid);
+    final data = (await ref.get()).data();
+    if (data == null || !privateFields.any(data.containsKey)) return;
+    final tokens = (data['fcmTokens'] as List<dynamic>? ?? const [])
+        .whereType<String>()
+        .toList();
+    await _privateAccount(uid).set({
+      'email': data['email'] is String
+          ? data['email'] as String
+          : (_auth.currentUser?.email ?? ''),
+      'fcmTokens': FieldValue.arrayUnion(tokens),
+    }, SetOptions(merge: true));
+    await ref.update({
+      for (final field in privateFields) field: FieldValue.delete(),
+    });
+  }
+
+  /// Public profiles carry no email. The signed-in user's own address comes
+  /// from Firebase Auth; other students' addresses are never available.
+  Map<String, dynamic> _withEmail(String uid, Map<String, dynamic> data) => {
+    ...data,
+    'email': uid == _auth.currentUser?.uid ? (_auth.currentUser?.email ?? '') : '',
+  };
+
   Stream<User?> get authStateChanges => _auth.authStateChanges();
   User? get currentUser => _auth.currentUser;
 
-  Future<UserCredential> signIn(String email, String password) =>
-      _auth.signInWithEmailAndPassword(email: email.trim(), password: password);
+  Future<UserCredential> signIn(String email, String password) async {
+    final credential = await _auth.signInWithEmailAndPassword(
+      email: email.trim(),
+      password: password,
+    );
+    await migratePrivateFields(credential.user!.uid);
+    return credential;
+  }
 
   Future<UserCredential> signInWithGoogle() async {
     final googleSignIn = GoogleSignIn.instance;
@@ -62,7 +117,9 @@ class AuthRepository {
         photoUrl: user.photoURL,
         createdAt: DateTime.now(),
       );
-      await _firestore.collection('users').doc(user.uid).set(profile.toJson());
+      await _createProfile(profile);
+    } else {
+      await migratePrivateFields(user.uid);
     }
     return userCredential;
   }
@@ -87,7 +144,7 @@ class AuthRepository {
       university: university.trim(),
       createdAt: DateTime.now(),
     );
-    await _firestore.collection('users').doc(user.uid).set(profile.toJson());
+    await _createProfile(profile);
     return credential;
   }
 
@@ -123,7 +180,7 @@ class AuthRepository {
   Future<UserProfile?> getProfile(String uid) async {
     final snapshot = await _firestore.collection('users').doc(uid).get();
     final data = snapshot.data();
-    return data == null ? null : UserProfile.fromJson(data);
+    return data == null ? null : UserProfile.fromJson(_withEmail(uid, data));
   }
 
   Stream<UserProfile?> watchProfile(String uid) => _firestore
@@ -133,6 +190,6 @@ class AuthRepository {
       .map(
         (snapshot) => snapshot.data() == null
             ? null
-            : UserProfile.fromJson(snapshot.data()!),
+            : UserProfile.fromJson(_withEmail(uid, snapshot.data()!)),
       );
 }

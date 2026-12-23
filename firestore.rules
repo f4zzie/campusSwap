@@ -19,8 +19,59 @@ service cloud.firestore {
       return request.resource.data[field] == resource.data[field];
     }
 
+    // A field that may only stay as it is or be removed (used to migrate
+    // private fields off the public profile).
+    function keptOrRemoved(field) {
+      return !(field in request.resource.data)
+        || (field in resource.data && request.resource.data[field] == resource.data[field]);
+    }
+
+    // Campus membership. The allowed email domains live in config/campus,
+    // which only the console or the Admin SDK can write. If that document is
+    // missing the get() fails and every check below is denied: it fails closed,
+    // with no domain guessed from the address.
+    function campusDomains() {
+      return get(/databases/$(database)/documents/config/campus).data.allowedDomains;
+    }
+
+    function isMember() {
+      return isVerified()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().split('@')[1] in campusDomains();
+    }
+
+    // Images are uploaded to Cloudinary; only its https delivery URLs are stored.
+    function isImageUrl(u) {
+      return u is string && u.size() <= 500
+        && u.matches('https://res[.]cloudinary[.]com/[A-Za-z0-9_-]+/image/upload/[^\\s]+');
+    }
+
+    function imagesOk(urls) {
+      return urls is list && urls.size() <= 6
+        && (urls.size() < 1 || isImageUrl(urls[0]))
+        && (urls.size() < 2 || isImageUrl(urls[1]))
+        && (urls.size() < 3 || isImageUrl(urls[2]))
+        && (urls.size() < 4 || isImageUrl(urls[3]))
+        && (urls.size() < 5 || isImageUrl(urls[4]))
+        && (urls.size() < 6 || isImageUrl(urls[5]));
+    }
+
+    function favoritePath(listingId) {
+      return /databases/$(database)/documents/users/$(request.auth.uid)/favorites/$(listingId);
+    }
+
+    function counterOnly(field) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([field]);
+    }
+
+    match /config/{docId} {
+      allow read, write: if false;
+    }
+
     // Users can read public profiles, but only edit their own.
     match /users/{userId} {
+      // Public profile: name, university, photo, bio, rating. The email address
+      // and push tokens live in users/{uid}/private/account.
       allow read: if signedIn();
       // A new account must create its own profile at sign-up, before the email
       // is verified. Everything else still requires isVerified(), and the
@@ -29,22 +80,35 @@ service cloud.firestore {
       allow create: if signedIn()
         && request.auth.uid == userId
         && request.resource.data.id == userId
-        && request.resource.data.email is string
+        && !('email' in request.resource.data)
+        && !('fcmTokens' in request.resource.data)
         && request.resource.data.displayName is string
         && request.resource.data.university is string
-        && request.resource.data.fcmTokens is list
         // New accounts are always plain users; admin is granted out of band.
         && request.resource.data.role == 'user';
       allow update: if isSelf(userId)
         && unchanged('id')
-        && unchanged('email')
         && unchanged('createdAt')
         && unchanged('role')
         // Rating is owned by the review system, not the user themselves.
         && unchanged('rating')
         && unchanged('ratingCount')
-        && request.resource.data.fcmTokens is list;
+        // Older profiles still hold these; they may only be removed.
+        && keptOrRemoved('email')
+        && keptOrRemoved('fcmTokens');
       allow delete: if false;
+
+      // Email address and push tokens: readable and writable by the owner only.
+      // Written at sign-up, before the email is verified.
+      match /private/{docId} {
+        allow read: if signedIn() && request.auth.uid == userId;
+        allow write: if signedIn() && request.auth.uid == userId
+          && docId == 'account'
+          && request.resource.data.keys().hasOnly(['email', 'fcmTokens'])
+          && request.resource.data.email is string
+          && request.resource.data.fcmTokens is list
+          && request.resource.data.fcmTokens.size() <= 10;
+      }
 
       // Saved listings belong to the owning user only.
       match /favorites/{listingId} {
@@ -56,7 +120,7 @@ service cloud.firestore {
     match /listings/{listingId} {
       allow read: if signedIn();
 
-      allow create: if isVerified()
+      allow create: if isMember()
         && request.resource.data.sellerId == request.auth.uid
         && request.resource.data.title is string
         && request.resource.data.title.size() >= 3
@@ -66,10 +130,10 @@ service cloud.firestore {
         && request.resource.data.description.size() <= 500
         && request.resource.data.price is number
         && request.resource.data.price >= 0
-        && request.resource.data.imageUrls is list
-        && request.resource.data.imageUrls.size() <= 6
+        && imagesOk(request.resource.data.imageUrls)
         && request.resource.data.status == 'active'
         && request.resource.data.favoriteCount == 0
+        && request.resource.data.viewCount == 0
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
 
@@ -79,26 +143,40 @@ service cloud.firestore {
           resource.data.sellerId == request.auth.uid
           && unchanged('sellerId')
           && unchanged('createdAt')
+          // Counters are not the owner's to set.
+          && unchanged('viewCount')
+          && unchanged('favoriteCount')
           && request.resource.data.title.size() >= 3
           && request.resource.data.title.size() <= 70
           && request.resource.data.description.size() >= 15
           && request.resource.data.description.size() <= 500
           && request.resource.data.price >= 0
-          && request.resource.data.imageUrls.size() <= 6
+          && imagesOk(request.resource.data.imageUrls)
           && (request.resource.data.status in ['active', 'reserved', 'sold', 'swapped'])
           && request.resource.data.updatedAt == request.time
         )
-        // Any signed-in student may register a single view.
+        // Another student may register a single view. (Repeat views by the
+        // same student still count; stopping that needs a server.)
         || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewCount'])
+          resource.data.sellerId != request.auth.uid
+          && counterOnly('viewCount')
           && request.resource.data.viewCount == resource.data.viewCount + 1
         )
-        // Favoriting adjusts the saved counter by exactly one, either way.
+        // The saved counter moves by one only in the same write that creates
+        // or deletes the student's own favourite document for this listing.
         || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['favoriteCount'])
+          counterOnly('favoriteCount')
           && (
-            request.resource.data.favoriteCount == resource.data.favoriteCount + 1
-            || request.resource.data.favoriteCount == resource.data.favoriteCount - 1
+            (
+              request.resource.data.favoriteCount == resource.data.favoriteCount + 1
+              && !exists(favoritePath(listingId))
+              && existsAfter(favoritePath(listingId))
+            )
+            || (
+              request.resource.data.favoriteCount == resource.data.favoriteCount - 1
+              && exists(favoritePath(listingId))
+              && !existsAfter(favoritePath(listingId))
+            )
           )
         )
       );
@@ -110,7 +188,7 @@ service cloud.firestore {
     match /conversations/{conversationId} {
       allow read: if isVerified() && request.auth.uid in resource.data.participantIds;
 
-      allow create: if isVerified()
+      allow create: if isMember()
         && request.auth.uid in request.resource.data.participantIds
         && request.resource.data.buyerId == request.auth.uid
         && request.resource.data.buyerId != request.resource.data.sellerId
@@ -131,7 +209,7 @@ service cloud.firestore {
       match /messages/{messageId} {
         allow read: if isVerified()
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
-        allow create: if isVerified()
+        allow create: if isMember()
           && request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds
           && request.resource.data.senderId == request.auth.uid
           && request.resource.data.text is string
@@ -140,6 +218,11 @@ service cloud.firestore {
           && (
             request.resource.data.text.size() > 0
             || request.resource.data.imageUrl is string
+          )
+          && (
+            !('imageUrl' in request.resource.data)
+            || request.resource.data.imageUrl == null
+            || isImageUrl(request.resource.data.imageUrl)
           )
           && request.resource.data.sentAt == request.time;
         allow update, delete: if false;
@@ -150,11 +233,15 @@ service cloud.firestore {
     match /swaps/{swapId} {
       allow read: if isVerified() && request.auth.uid in resource.data.participantIds;
 
-      allow create: if isVerified()
+      allow create: if isMember()
         && request.resource.data.offererId == request.auth.uid
-        && request.auth.uid in request.resource.data.participantIds
-        && request.resource.data.participantIds.size() == 2
         && request.resource.data.ownerId != request.auth.uid
+        // The owner must be the listing's seller, and the listing must be open.
+        && get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.sellerId
+             == request.resource.data.ownerId
+        && get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.status == 'active'
+        && request.resource.data.participantIds.size() == 2
+        && request.resource.data.participantIds.hasAll([request.auth.uid, request.resource.data.ownerId])
         && request.resource.data.status == 'pending'
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
@@ -183,16 +270,30 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // In-app notifications live under the recipient's own tree. Any verified
-    // student may drop a notification for another (e.g. a new message or swap
-    // offer) since there is no Cloud Function sender, but only the owner can
-    // read, mark read, or clear them.
+    // In-app notifications live under the recipient's own tree. There is no
+    // Cloud Function sender, so the sender writes them, but only about a
+    // conversation or swap that both the sender and the recipient take part in.
+    // Only the owner can read, mark read, or clear them.
+    function sharedWith(userId, collectionName, relatedId) {
+      return relatedId is string
+        && request.auth.uid != userId
+        && get(/databases/$(database)/documents/$(collectionName)/$(relatedId)).data.participantIds
+             .hasAll([request.auth.uid, userId]);
+    }
+
     match /notifications/{userId}/items/{itemId} {
       allow read: if isSelf(userId);
-      allow create: if isVerified()
+      allow create: if isMember()
         && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
         && request.resource.data.body is string
-        && request.resource.data.type is string
+        && request.resource.data.body.size() <= 300
+        && (
+          (request.resource.data.type == 'message'
+            && sharedWith(userId, 'conversations', request.resource.data.relatedId))
+          || (request.resource.data.type in ['swapRequest', 'swapAccepted', 'swapDeclined']
+            && sharedWith(userId, 'swaps', request.resource.data.relatedId))
+        )
         && request.resource.data.read == false
         && request.resource.data.createdAt == request.time;
       // The owner may only flip the read flag.
@@ -203,7 +304,7 @@ service cloud.firestore {
 
     // Reports are write-only from clients; moderators read them in the console.
     match /reports/{reportId} {
-      allow create: if isVerified()
+      allow create: if isMember()
         && request.resource.data.reporterId == request.auth.uid
         && request.resource.data.reason is string
         && request.resource.data.reason.size() > 0

@@ -19,12 +19,14 @@ import {
   getDoc,
   updateDoc,
   deleteDoc,
+  writeBatch,
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
 import { readFileSync } from 'node:fs';
 
 const PROJECT = 'campusswap-2c21f';
+const IMG = 'https://res.cloudinary.com/demo-cloud/image/upload/v1/campusswap/1.jpg';
 const T0 = Timestamp.fromDate(new Date('2020-01-01T00:00:00Z')); // fixed "old" time
 
 // ---- tiny test harness -----------------------------------------------------
@@ -64,12 +66,13 @@ const newbie = unverified('newbie', 'newbie@uni.edu'); // authed, not verified
 const guest = env.unauthenticatedContext().firestore(); // signed out
 
 // ---- payload helpers -------------------------------------------------------
-const profile = (uid, email, extra = {}) => ({
+// The email address and push tokens live in users/{uid}/private/account, not
+// in the public profile (see firestore.hardening.test.mjs). `email` is kept as
+// a parameter so the call sites read naturally.
+const profile = (uid, _email, extra = {}) => ({
   id: uid,
-  email,
   displayName: 'Test User',
   university: 'Uni',
-  fcmTokens: [],
   rating: 0,
   ratingCount: 0,
   role: 'user',
@@ -89,7 +92,7 @@ const listing = (sellerId, extra = {}) => ({
   type: 'sale',
   campus: 'Main',
   favoriteCount: 0,
-  imageUrls: ['https://x/1.jpg'],
+  imageUrls: [IMG],
   status: 'active',
   searchKeywords: [],
   viewCount: 0,
@@ -143,7 +146,7 @@ const notif = (extra = {}) => ({
   title: 'New message',
   body: 'You have a message',
   type: 'message',
-  relatedId: null,
+  relatedId: 'c1', // a conversation bob and alice share
   read: false,
   createdAt: serverTimestamp(),
   ...extra,
@@ -152,6 +155,10 @@ const notif = (extra = {}) => ({
 // ---- seed data that update/read tests depend on (rules disabled) -----------
 await env.withSecurityRulesDisabled(async (ctx) => {
   const db = ctx.firestore();
+  // Campus membership is read from this document; tests use uni.edu addresses.
+  await setDoc(doc(db, 'config/campus'), { allowedDomains: ['uni.edu'] });
+  // The listing that swap() proposals point at.
+  await setDoc(doc(db, 'listings/L'), seededListing('alice'));
   await setDoc(doc(db, 'listings/l_read'), seededListing('alice'));
   await setDoc(doc(db, 'listings/l_edit'), seededListing('alice'));
   await setDoc(doc(db, 'listings/l_view'), seededListing('alice', { viewCount: 0 }));
@@ -220,7 +227,7 @@ await test('listings', 'negative price is rejected', () =>
   assertFails(setDoc(doc(alice, 'listings/new6'), listing('alice', { price: -1 }))));
 await test('listings', 'more than 6 images is rejected', () =>
   assertFails(setDoc(doc(alice, 'listings/new7'),
-    listing('alice', { imageUrls: ['1', '2', '3', '4', '5', '6', '7'].map((n) => `https://x/${n}.jpg`) }))));
+    listing('alice', { imageUrls: ['1', '2', '3', '4', '5', '6', '7'].map(() => IMG) }))));
 await test('listings', 'non-zero favoriteCount at create is rejected', () =>
   assertFails(setDoc(doc(alice, 'listings/new8'), listing('alice', { favoriteCount: 3 }))));
 await test('listings', 'client-clock createdAt is rejected (must be serverTimestamp)', () =>
@@ -243,8 +250,13 @@ await test('listings', 'any student may increment viewCount by 1', () =>
   assertSucceeds(updateDoc(doc(bob, 'listings/l_view'), { viewCount: 1 })));
 await test('listings', 'cannot jump viewCount by more than 1', () =>
   assertFails(updateDoc(doc(carol, 'listings/l_view'), { viewCount: 99 })));
-await test('listings', 'favoriting adjusts counter by exactly one', () =>
-  assertSucceeds(updateDoc(doc(bob, 'listings/l_fav'), { favoriteCount: 1 })));
+await test('listings', 'favoriting adjusts counter by exactly one', () => {
+  // The counter moves only together with the student's own favourite document.
+  const b = writeBatch(bob);
+  b.set(doc(bob, 'users/bob/favorites/l_fav'), { savedAt: serverTimestamp() });
+  b.update(doc(bob, 'listings/l_fav'), { favoriteCount: 1 });
+  return assertSucceeds(b.commit());
+});
 await test('listings', 'cannot jump favoriteCount by more than 1', () =>
   assertFails(updateDoc(doc(carol, 'listings/l_fav'), { favoriteCount: 5 })));
 await test('listings', 'non-owner cannot delete a listing', () =>
@@ -276,7 +288,7 @@ await test('chat', 'empty message with no photo is rejected', () =>
     { id: 'm3', senderId: 'bob', text: '', readBy: [], sentAt: serverTimestamp() })));
 await test('chat', 'photo-only message is allowed', () =>
   assertSucceeds(setDoc(doc(bob, 'conversations/c1/messages/m4'),
-    { id: 'm4', senderId: 'bob', text: '', imageUrl: 'https://x/p.jpg', readBy: [], sentAt: serverTimestamp() })));
+    { id: 'm4', senderId: 'bob', text: '', imageUrl: IMG, readBy: [], sentAt: serverTimestamp() })));
 await test('chat', 'client-clock sentAt is rejected', () =>
   assertFails(setDoc(doc(bob, 'conversations/c1/messages/m5'),
     { id: 'm5', senderId: 'bob', text: 'hi', readBy: [], sentAt: Timestamp.now() })));
