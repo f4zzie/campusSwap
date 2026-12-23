@@ -20,10 +20,18 @@ class NotificationService {
   }
 
   static Future<void> _saveToken(String token) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-    await FirebaseFirestore.instance.collection('users').doc(uid).update({
-      'fcmTokens': FieldValue.arrayUnion([token]),
-    });
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    final uid = user.uid;
+    // Push tokens are private to the account holder (users/{uid}/private/account).
+    await FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('private')
+        .doc('account')
+        .set({
+          'email': user.email ?? '',
+          'fcmTokens': FieldValue.arrayUnion([token]),
+        }, SetOptions(merge: true));
   }
 }
