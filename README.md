@@ -4,14 +4,17 @@ A campus marketplace for students: list textbooks, electronics, dorm gear and
 supplies for sale, swap, or free — then chat with the other student to arrange
 the handoff.
 
-Built with Flutter + Firebase (Auth, Cloud Firestore, Storage, Cloud Messaging).
+Built with Flutter + Firebase (Auth, Cloud Firestore, Cloud Messaging), with
+images hosted on Cloudinary.
 
 ## Features
 
-- **Email/password auth** with a campus verification gate (`@university` email).
+- **Email/password and Google sign-in** with email verification. Trading
+  (listings, chat, swaps, notifications, reports) is limited to the email
+  domains listed in the `config/campus` document; see [Campus domains](#campus-domains).
 - **Browse & search** listings with category / type filters, sorting, and a
   keyword index maintained on every write.
-- **Create listing** with up to 6 photos uploaded to Firebase Storage, plus
+- **Create listing** with up to 6 photos uploaded to Cloudinary, plus
   course code / ISBN fields for textbooks. Listing owners can edit, mark
   reserved/sold/swapped, or delete.
 - **Favorites** stored per-user in a `users/{uid}/favorites` subcollection.
@@ -25,15 +28,15 @@ Built with Flutter + Firebase (Auth, Cloud Firestore, Storage, Cloud Messaging).
 - **Reports** — flag a listing with a reason and optional details.
 - **Profiles** — editable name, university, bio and photo; profile shows rating,
   review count and listing count.
-- **Push notifications** — FCM tokens saved to the user profile and refreshed
+- **Push notifications** — FCM tokens saved to the private account document and refreshed
   on rotation (server-side delivery needs a Cloud Function — see below).
 - **Kenyan shilling** pricing (`KSh 1,500`) via a single currency formatter.
 - **Dark mode**, persisted across sessions.
 
 > **No Cloud Function yet.** In-app notifications are written client-side by the
 > repository when an action happens (a message sent, a swap proposed/answered).
-> Security rules let any verified student create a notification in another
-> user's feed but only the owner may read, mark read, or delete it. Delivering
+> Security rules only let a student create a notification for someone they share
+> that conversation or swap with; only the owner may read, mark read, or delete it. Delivering
 > those as real push notifications requires a backend FCM sender (out of scope).
 
 ## Tech stack
@@ -43,7 +46,8 @@ Built with Flutter + Firebase (Auth, Cloud Firestore, Storage, Cloud Messaging).
 | UI | Flutter (Material 3), `go_router` for navigation |
 | State | Riverpod 3 |
 | Models | Freezed + `json_serializable` |
-| Backend | Firebase Auth, Cloud Firestore, Cloud Storage, FCM |
+| Backend | Firebase Auth, Cloud Firestore, FCM |
+| Image hosting | Cloudinary (unsigned upload preset; see [docs/security.md](docs/security.md)) |
 | Images | `image_picker` + `cached_network_image` |
 
 ## Project structure
@@ -61,7 +65,9 @@ lib/
     screens/                    # One file per screen
     widgets/app_widgets.dart    # Shared cards, states, formatters
 firestore.rules                 # Firestore security rules
-storage.rules                   # Cloud Storage security rules
+storage.rules                   # Cloud Storage rules (not used by the app today)
+test_rules/                     # Security-rules tests against the Firebase emulator
+docs/security.md                # Threat model, rules design, upload design
 firestore.indexes.json          # Composite indexes
 test/                           # Unit + widget tests
 ```
@@ -70,7 +76,9 @@ test/                           # Unit + widget tests
 
 | Path | Purpose |
 | --- | --- |
-| `users/{uid}` | Profile, campus, bio, photo, FCM tokens |
+| `users/{uid}` | Public profile: name, university, bio, photo, rating |
+| `users/{uid}/private/account` | Email address and FCM tokens, readable only by the owner |
+| `config/campus` | `allowedDomains`: email domains that may trade. Console or Admin SDK only |
 | `users/{uid}/favorites/{listingId}` | Saved listings |
 | `listings/{listingId}` | Listing document incl. `searchKeywords` + `viewCount` |
 | `conversations/{id}` | Chat thread metadata (participants, last message) |
@@ -143,24 +151,46 @@ Firebase console before an iOS build.
 ## Development
 
 ```bash
-flutter analyze                 # Static analysis (currently clean)
+flutter analyze                 # Static analysis
 flutter test                    # Unit + widget tests
+npm --prefix test_rules ci && npm --prefix test_rules test   # Rules tests (needs the Firebase CLI and Java)
 dart run build_runner build --delete-conflicting-outputs   # After model changes
 ```
 
 ## Security rules highlights
 
-- Only verified students can read listings; only owners can edit or delete
-  them, and `sellerId` / `createdAt` are immutable once written.
-- Listing owners may change status and content; any signed-in student may
-  increment `viewCount` by exactly one per write.
-- Favorites live under the owning user and are private; the listing's
-  `favoriteCount` may only be moved by exactly ±1 per write.
-- Chat is restricted to the two participants of a conversation.
-- Swap proposals can only be accepted/declined by the listing owner, or
-  cancelled by the proposer, and only while still pending.
+The full design, the threat model and the remaining gaps are in
+[docs/security.md](docs/security.md). Every point below has a test in
+`test_rules/`.
+
+- A public profile never holds the email address or push tokens; those live in
+  `users/{uid}/private/account`, which only the owner can read or write.
+- Trading needs a verified email whose domain is listed in `config/campus`. If
+  that document is missing, every trading write is denied.
+- Only owners can edit or delete listings; `sellerId`, `createdAt`, `viewCount`
+  and `favoriteCount` are not theirs to change.
+- Another student may add exactly one view per write. `favoriteCount` moves by
+  one only in the same write that creates or deletes that student's own
+  favourite document.
+- Listing photos and chat photos must be Cloudinary `https` delivery URLs.
+- A swap proposal must name the listing's real seller as owner, for an active
+  listing, with exactly the two of them as participants. Only the owner can
+  accept or decline, and only the proposer can cancel, while it is pending.
+- A notification can only be sent to someone who shares the referenced
+  conversation or swap, with bounded text and no system types.
 - Users cannot self-assign `role`, `rating`, or `ratingCount`.
-- Reports are write-only to clients — reading them requires the console or
-  privileged tooling.
-- Storage: listing, profile, and chat images each live under owner/scope-based
-  paths, capped at 5 MB and restricted to `image/*` content types.
+- Reports are write-only to clients.
+
+### Campus domains
+
+Create `config/campus` in the Firebase console before deploying these rules,
+with your real campus domains, for example `{ "allowedDomains": ["students.example.ac.ke"] }`.
+Domains are compared in lower case. Without this document nobody can trade.
+
+### Moving existing profiles
+
+Profiles created before the split still hold `email` and `fcmTokens`. The app
+moves them into `private/account` the next time each student signs in.
+`scripts/migrate_private_fields.mjs` does the same for every profile with the
+Admin SDK. Run it once after deploying the rules, so that students who do not
+open the app are covered too.
