@@ -160,7 +160,8 @@ dart run build_runner build --delete-conflicting-outputs   # After model changes
 ## Security rules highlights
 
 The full design, the threat model and the remaining gaps are in
-[docs/security.md](docs/security.md). Every point below has a test in
+[docs/security.md](docs/security.md). Each weakness that was fixed, with its reproduction,
+tests and CWE/OWASP mapping, is in [docs/security/assessment.md](docs/security/assessment.md). Every point below has a test in
 `test_rules/`.
 
 - A public profile never holds the email address or push tokens; those live in
